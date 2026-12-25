@@ -17,6 +17,8 @@ class Choice:
     label: str
     streams: tuple
     audio: bool = False
+    dimensions: tuple = (None, None)
+    fps: float | None = None
 
     @property
     def selector(self):
@@ -46,25 +48,25 @@ def stream_size(fmt, duration):
     return fmt["format_id"], max(1, int(size)) if size else None, True
 
 
-def available_choices(info):
-    """Use the extractor's ranked formats; never invent or upscale resolutions."""
+def format_candidates(info):
+    """Return ranked variants, including alternatives at the same resolution."""
     formats = info.get("formats") or [info]
-    formats = [f for f in formats if not f.get("has_drm")
+    formats = [f for f in formats if not f.get("has_drm") and f.get("__working") is not False
                and re.fullmatch(r"[A-Za-z0-9_.-]+", str(f.get("format_id", "")))]
     duration = info.get("duration")
     audio = [f for f in formats if f.get("acodec") not in (None, "none")]
     audio_only = [f for f in audio if f.get("vcodec") == "none"]
     m4a = [f for f in audio_only if f.get("ext") == "m4a"]
-    video = {}
+    video = []
     for f in formats:
         if f.get("ext") != "mp4" or f.get("vcodec") == "none":
             continue
         separate = f.get("acodec") == "none"
         if separate and audio and not m4a:
             continue
-        streams = [stream_size(f, duration)]
+        variants = [(stream_size(f, duration),)]
         if separate and m4a:
-            streams.append(stream_size(m4a[-1], duration))
+            variants = [(stream_size(f, duration), stream_size(a, duration)) for a in m4a]
         height, width = f.get("height"), f.get("width")
         resolution = min(height, width) if height and width else height
         # Use source dimensions for unusual and portrait videos.
@@ -75,22 +77,50 @@ def available_choices(info):
             label += f" · {f['fps']:g} fps"
         if separate and not audio:
             label += " · no audio"
-        video[resolution] = Choice(label, tuple(streams))
-    choices = [video[h] for h in sorted(video, key=lambda h: h or 0, reverse=True)]
+        video.extend((resolution, Choice(label, streams, False, (width, height), f.get("fps")))
+                     for streams in variants)
     # Generic direct links may omit codec metadata entirely.
     unknown_audio = [f for f in formats if f.get("acodec") is None
                      and f.get("ext") in {"mp4", "webm", "m4a", "mp3", "ogg", "wav"}]
-    candidates = audio_only or audio or unknown_audio
-    audio_choice = (
-        Choice("MP3 · 192 kbps target" + (" · audio unverified" if not audio else ""),
-               (stream_size(candidates[-1], duration),), True)
-        if candidates else None
-    )
-    return choices, audio_choice
+    candidates = audio or unknown_audio
+    # Prefer audio-only streams over muxed sources for audio conversion.
+    if audio_only:
+        candidates = [f for f in audio if f not in audio_only] + audio_only
+    audio_choices = [Choice("MP3 · 192 kbps target" + (" · audio unverified" if not audio else ""),
+                            (stream_size(f, duration),), True) for f in candidates]
+    return video, audio_choices
+
+
+def available_choices(info):
+    """Show one preferred compatible variant per source resolution."""
+    candidates, audio = format_candidates(info)
+    video = dict(candidates)
+    return [video[h] for h in sorted(video, key=lambda h: h or 0, reverse=True)], audio[-1] if audio else None
+
+
+def select_current_format(ydl, ctx, choice):
+    """Resolve against current metadata and try equivalent variants, not a lower quality."""
+    video, audio = format_candidates({"formats": ctx["formats"]})
+    candidates = audio if choice.audio else [
+        c for _, c in video
+        if c.dimensions == choice.dimensions and (choice.fps is None or c.fps == choice.fps)
+    ]
+    # Prefer the original selection, then other variants with the same dimensions and FPS.
+    ordered = [c for c in reversed(candidates) if c.selector == choice.selector]
+    ordered += [c for c in reversed(candidates) if c.selector != choice.selector]
+    for candidate in ordered:
+        for selected in ydl.build_format_selector(candidate.selector)(ctx):
+            yield selected, candidate
+            return
+
+
 
 
 def common_options():
     opts = {"noplaylist": True, "socket_timeout": 20, "quiet": True, "noprogress": True}
+    ffmpeg = find_tool("ffmpeg")
+    if ffmpeg:
+        opts["ffmpeg_location"] = ffmpeg
     deno = find_tool("deno")
     if deno:
         opts["js_runtimes"] = {"deno": {"path": deno}}
@@ -176,7 +206,7 @@ class AnalyzeWorker(QThread):
     def run(self):
         try:
             validate_url(self.url)
-            with SingleVideoDL({**common_options(), "format": "best/bestvideo/bestaudio"}) as ydl:
+            with SingleVideoDL({**common_options(), "simulate": "list_only"}) as ydl:
                 info = ydl.extract_info(self.url, download=False)
             if self.isInterruptionRequested():
                 raise Cancelled
@@ -216,7 +246,8 @@ class DownloadWorker(QThread):
         except Exception as exc:
             detail = safe_error(exc)
             if "Requested format is not available" in detail:
-                detail = "The selected format is no longer available. Analyze the link again."
+                detail = ("No usable variant of the selected quality is currently available. "
+                          "The source may restrict downloads or have changed; analyze again.")
             self.result = (False, f"Download failed: {detail}")
 
     def check_cancelled(self):
@@ -232,9 +263,24 @@ class DownloadWorker(QThread):
         folder = output_folder(self.folder)
         files = []
         suffix = " [audio]" if self.choice.audio else " [%(format_id)s]"
+        def select_format(ctx):
+            self.check_cancelled()
+            for selected, current in select_current_format(ydl, ctx, self.choice):
+                self.check_cancelled()
+                previous = self.streams
+                self.streams = {
+                    sid: [0, size or previous.get(sid, [0, None])[1], estimate, False]
+                    for sid, size, estimate in current.streams
+                }
+                if current.selector != self.choice.selector:
+                    self.message.emit("Using another available stream at the same selected quality.")
+                yield selected
+
         opts = {
             **common_options(),
             **media_options(self.choice),
+            "format": select_format,
+            "check_formats": "selected",
             "paths": {"home": str(folder)},
             "outtmpl": "%(title).150B [%(id).48B]" + suffix + ".%(ext)s",
             "overwrites": False,
@@ -248,7 +294,7 @@ class DownloadWorker(QThread):
             "progress_hooks": [self.hook],
             "post_hooks": [files.append],
         }
-        self.message.emit("Downloading the selected format…")
+        self.message.emit("Checking current formats and downloading the selected quality…")
         with SingleVideoDL(opts) as ydl:
             code = ydl.download([self.url])
         self.check_cancelled()

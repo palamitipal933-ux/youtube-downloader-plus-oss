@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 from app import Window
-from downloader import Choice, DownloadWorker, SingleVideoDL, available_choices, media_options, output_folder, validate_url
+from downloader import Choice, DownloadWorker, SingleVideoDL, available_choices, media_options, output_folder, select_current_format, validate_url
 
 
 VIDEO = Choice("720p", (("22", 100, False),))
@@ -45,6 +45,35 @@ class Tests(unittest.TestCase):
         self.assertEqual(media_options(video[2])["format"], "best*[format_id=360]+best*[format_id=audio]")
         self.assertEqual(video[2].size, 37000)
         self.assertEqual(media_options(audio)["postprocessors"][0]["preferredquality"], "192")
+
+    def test_current_format_changes_without_downgrading(self):
+        def v(sid, height=1080, **extra):
+            return dict(format_id=sid, url="https://example.com/video", height=height, width=height * 16 // 9,
+                        ext="mp4", vcodec="h264", acodec="none", fps=30, **extra)
+        def a(sid):
+            return dict(format_id=sid, url="https://example.com/audio", ext="m4a", vcodec="none", acodec="aac")
+        original = [v("137"), a("140")]
+        choice = available_choices({"formats": original})[0][0]
+        current = [v("136", 720), v("different"), a("new-audio")]
+        with SingleVideoDL({"quiet": True}) as ydl:
+            ctx = {"formats": current, "has_merged_format": False, "incomplete_formats": False}
+            picked = list(select_current_format(ydl, ctx, choice))
+            self.assertEqual(picked[0][0]["format_id"], "different+new-audio")
+            ctx["formats"] = [v("136", 720), a("140")]
+            self.assertEqual(list(select_current_format(ydl, ctx, choice)), [])
+
+    def test_unavailable_preferred_variant_falls_back(self):
+        formats = [
+            dict(format_id="low", ext="mp4", vcodec="h264", acodec="aac", height=720, width=1280),
+            dict(format_id="alternative", ext="mp4", vcodec="h264", acodec="aac", height=1080, width=1920),
+            dict(format_id="preferred", ext="mp4", vcodec="h264", acodec="aac", height=1080, width=1920),
+        ]
+        choice = available_choices({"formats": formats})[0][0]
+        def checked(self, candidates, **kwargs):
+            yield from (f for f in candidates if f["format_id"] != "preferred")
+        with SingleVideoDL({"quiet": True, "check_formats": "selected"}) as ydl, patch.object(SingleVideoDL, "_check_formats", checked):
+            ctx = {"formats": formats, "has_merged_format": True, "incomplete_formats": False}
+            self.assertEqual(list(select_current_format(ydl, ctx, choice))[0][0]["format_id"], "alternative")
 
     def test_unknown_and_estimated_sizes(self):
         video, _ = available_choices({"formats": [{"format_id": "mp4", "ext": "mp4"}]})

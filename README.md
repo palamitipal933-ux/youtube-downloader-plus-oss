@@ -10,7 +10,7 @@ A small desktop GUI for saving individual videos you created or have explicit pe
 - A selectable destination, resumable partial downloads where supported, and cooperative cancellation.
 - No account credentials, browser cookies, or access-control bypass features.
 
-Paste a link and click **Analyze link**. Select an available quality, then click **Start download**. The app does not upscale or silently fall back to another resolution. Transfer sizes are marked approximate when estimated, and unknown when the source does not report enough information. MP3 and merged output sizes can differ from transfer sizes. Cancelling may take until the current network or processing step ends. Speed depends on the server and connection.
+Paste a link and click **Analyze link**. Select an available quality, then click **Start download**. The app rechecks the source when a download starts and can use a different compatible stream at the same selected dimensions and frame rate. It does not upscale or silently fall back to another resolution. Formats can be advertised but unavailable because of source restrictions; those requests may still fail. Transfer sizes are marked approximate when estimated, and unknown when the source does not report enough information. MP3 and merged output sizes can differ from transfer sizes. Cancelling may take until the current network or processing step ends. Speed depends on the server and connection.
 
 ## Installation
 
