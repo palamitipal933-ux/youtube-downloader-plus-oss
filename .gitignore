@@ -1,0 +1,12 @@
+__pycache__/
+.venv/
+dist/
+build/
+*.spec
+.env
+*.log
+.DS_Store
+.env.*
+*.pem
+*.key
+cookies.txt
