@@ -124,6 +124,23 @@ class Tests(unittest.TestCase):
         job.hook({"status": "finished", "info_dict": {"format_id": "a"}, "total_bytes": 20})
         self.assertEqual(result, [40, 80, 90, 99])
 
+    def test_long_large_media_has_no_artificial_limit(self):
+        # Exercise a 12-hour 125 GB input without allocating a giant file.
+        total = 125_000_000_000
+        info = {"duration": 12 * 3600, "formats": [
+            {"format_id": "long", "ext": "mp4", "height": 1080, "width": 1920,
+             "vcodec": "h264", "acodec": "aac", "filesize": total}]}
+        choice = available_choices(info)[0][0]
+        self.assertEqual(choice.size, total)
+        job = DownloadWorker("https://example.com/long", ".", choice, False)
+        result = []
+        job.progress.connect(lambda percent, status, stats: result.append((percent, stats)))
+        job.hook({"status": "downloading", "downloaded_bytes": total // 2,
+                  "total_bytes": total, "info_dict": {"format_id": "long"}})
+        self.assertEqual(result[0][0], 50)
+        self.assertIn("125,000.00 MB", result[0][1])
+        self.assertIn("62,500.00 MB", result[0][1])
+
     def test_unknown_progress(self):
         job = DownloadWorker("https://example.com/a", ".", Choice("unknown", (("v", None, True),)), False)
         result = []
