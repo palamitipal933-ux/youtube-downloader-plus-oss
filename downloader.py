@@ -1,6 +1,8 @@
 """Download one authorized item and verify the final file before reporting success."""
 
 import os
+import re
+from dataclasses import dataclass
 import shutil
 import sys
 from pathlib import Path
@@ -10,14 +12,94 @@ from urllib.parse import urlsplit
 import yt_dlp
 from PySide6.QtCore import QThread, Signal
 
-QUALITY = {
-    "Best available": None,
-    "4K (2160p)": 2160,
-    "1440p": 1440,
-    "1080p": 1080,
-    "720p": 720,
-    "480p": 480,
-}
+@dataclass(frozen=True)
+class Choice:
+    label: str
+    streams: tuple
+    audio: bool = False
+
+    @property
+    def selector(self):
+        return "+".join(f"best*[format_id={stream[0]}]" for stream in self.streams)
+
+    @property
+    def size(self):
+        return sum(s[1] for s in self.streams) if all(s[1] for s in self.streams) else None
+
+    @property
+    def estimated(self):
+        return any(s[2] for s in self.streams)
+
+
+def byte_label(size, estimated=False):
+    if size is None:
+        return "Unknown"
+    return ("~" if estimated else "") + f"{size / 1_000_000:,.2f} MB"
+
+
+def stream_size(fmt, duration):
+    if fmt.get("filesize"):
+        return fmt["format_id"], max(1, int(fmt["filesize"])), False
+    size = fmt.get("filesize_approx")
+    if not size and duration and fmt.get("tbr"):
+        size = duration * fmt["tbr"] * 1000 / 8
+    return fmt["format_id"], max(1, int(size)) if size else None, True
+
+
+def available_choices(info):
+    """Use the extractor's ranked formats; never invent or upscale resolutions."""
+    formats = info.get("formats") or [info]
+    formats = [f for f in formats if not f.get("has_drm")
+               and re.fullmatch(r"[A-Za-z0-9_.-]+", str(f.get("format_id", "")))]
+    duration = info.get("duration")
+    audio = [f for f in formats if f.get("acodec") not in (None, "none")]
+    audio_only = [f for f in audio if f.get("vcodec") == "none"]
+    m4a = [f for f in audio_only if f.get("ext") == "m4a"]
+    video = {}
+    for f in formats:
+        if f.get("ext") != "mp4" or f.get("vcodec") == "none":
+            continue
+        separate = f.get("acodec") == "none"
+        if separate and audio and not m4a:
+            continue
+        streams = [stream_size(f, duration)]
+        if separate and m4a:
+            streams.append(stream_size(m4a[-1], duration))
+        height, width = f.get("height"), f.get("width")
+        resolution = min(height, width) if height and width else height
+        # Use source dimensions for unusual and portrait videos.
+        label = f"{resolution}p" if resolution else "Source quality (resolution unknown)"
+        if width and height:
+            label += f" · {width}×{height}"
+        if f.get("fps") and f["fps"] > 30:
+            label += f" · {f['fps']:g} fps"
+        if separate and not audio:
+            label += " · no audio"
+        video[resolution] = Choice(label, tuple(streams))
+    choices = [video[h] for h in sorted(video, key=lambda h: h or 0, reverse=True)]
+    # Generic direct links may omit codec metadata entirely.
+    unknown_audio = [f for f in formats if f.get("acodec") is None
+                     and f.get("ext") in {"mp4", "webm", "m4a", "mp3", "ogg", "wav"}]
+    candidates = audio_only or audio or unknown_audio
+    audio_choice = (
+        Choice("MP3 · 192 kbps target" + (" · audio unverified" if not audio else ""),
+               (stream_size(candidates[-1], duration),), True)
+        if candidates else None
+    )
+    return choices, audio_choice
+
+
+def common_options():
+    opts = {"noplaylist": True, "socket_timeout": 20, "quiet": True, "noprogress": True}
+    deno = find_tool("deno")
+    if deno:
+        opts["js_runtimes"] = {"deno": {"path": deno}}
+    return opts
+
+
+def safe_error(exc):
+    # Do not put signed media URLs or query tokens in the GUI log.
+    return re.sub(r"https?://[^\s]+", "[URL redacted]", str(exc))
 
 
 def validate_url(url):
@@ -60,23 +142,17 @@ def find_tool(name):
     return shutil.which(name, path=path)
 
 
-def media_options(audio, quality):
-    if audio:
-        return {
-            "format": "bestaudio/best",
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }],
-        }
-    height = QUALITY[quality]
-    cap = f"[height<={height}]" if height else ""
-    # A merge setting alone has no effect on a single, already muxed file.
-    return {
-        "format": f"bestvideo{cap}[ext=mp4]+bestaudio[ext=m4a]/best{cap}[ext=mp4]",
-        "merge_output_format": "mp4",
-    }
+def media_options(choice):
+    opts = {"format": choice.selector}
+    if choice.audio:
+        opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }]
+    else:
+        opts["merge_output_format"] = "mp4"
+    return opts
 
 
 class SingleVideoDL(yt_dlp.YoutubeDL):
@@ -91,29 +167,56 @@ class Cancelled(Exception):
     pass
 
 
+class AnalyzeWorker(QThread):
+    def __init__(self, url):
+        super().__init__()
+        self.url = url
+        self.result = (False, "Analysis stopped.")
+
+    def run(self):
+        try:
+            validate_url(self.url)
+            with SingleVideoDL({**common_options(), "format": "best/bestvideo/bestaudio"}) as ydl:
+                info = ydl.extract_info(self.url, download=False)
+            if self.isInterruptionRequested():
+                raise Cancelled
+            if info.get("is_live"):
+                raise ValueError("Live streams are not supported. Wait for the completed video.")
+            video, audio = available_choices(info)
+            if not video and not audio:
+                raise ValueError("No compatible downloadable MP4 or audio formats were found.")
+            self.result = (True, (info.get("title") or "Untitled", video, audio))
+        except Cancelled:
+            self.result = (False, "Analysis cancelled.")
+        except Exception as exc:
+            self.result = (False, f"Analysis failed: {safe_error(exc)}")
+
+
 class DownloadWorker(QThread):
-    progress = Signal(int, str)
+    progress = Signal(int, str, str)
     message = Signal(str)
 
-    def __init__(self, url, folder, audio, quality, fast):
+    def __init__(self, url, folder, choice, fast):
         super().__init__()
         self.url = url.strip()
         self.folder = folder
-        self.audio = audio
-        self.quality = quality
+        self.choice = choice
         self.fast = fast
         self.result = (False, "Download stopped.")
+        self.streams = {sid: [0, size, estimate, False] for sid, size, estimate in choice.streams}
+        self.output_size = None
 
     def run(self):
         try:
             out = self.download()
+            self.output_size = out.stat().st_size
             self.result = (True, f"File ready: {out}")
         except Cancelled:
             self.result = (False, "Cancelled. Restart to resume where supported.")
         except Exception as exc:
-            detail = str(exc)
-            if "Requested format is not available" in detail and not self.audio:
-                detail = "No compatible MP4 at this quality. Try Best available or another source."
+            detail = safe_error(exc)
+            if "Requested format is not available" in detail:
+                detail = "The selected format is no longer available. Analyze the link again."
             self.result = (False, f"Download failed: {detail}")
 
     def check_cancelled(self):
@@ -128,41 +231,33 @@ class DownloadWorker(QThread):
             raise RuntimeError("Install FFmpeg with ffprobe and make both available on PATH.")
         folder = output_folder(self.folder)
         files = []
-        # Separate audio intermediates from any existing video with the same ID.
-        suffix = " [audio]" if self.audio else ""
+        suffix = " [audio]" if self.choice.audio else " [%(format_id)s]"
         opts = {
-            **media_options(self.audio, self.quality),
+            **common_options(),
+            **media_options(self.choice),
             "paths": {"home": str(folder)},
             "outtmpl": "%(title).150B [%(id).48B]" + suffix + ".%(ext)s",
-            "noplaylist": True,
             "overwrites": False,
             "continuedl": True,
             "retries": 5,
             "fragment_retries": 5,
             "skip_unavailable_fragments": False,
-            "socket_timeout": 20,
             "concurrent_fragment_downloads": 8 if self.fast else 1,
             "windowsfilenames": True,
             "ffmpeg_location": ffmpeg,
             "progress_hooks": [self.hook],
             "post_hooks": [files.append],
-            "quiet": True,
-            "noprogress": True,
         }
-        deno = find_tool("deno")
-        if deno:
-            opts["js_runtimes"] = {"deno": {"path": deno}}
-        else:
-            self.message.emit("Deno was not found. Some YouTube formats may be unavailable.")
-        self.message.emit("Checking available formats…")
+        self.message.emit("Downloading the selected format…")
         with SingleVideoDL(opts) as ydl:
             code = ydl.download([self.url])
+        self.check_cancelled()
         if code:
             raise RuntimeError(f"yt-dlp exited with status {code}.")
         if len(files) != 1:
             raise RuntimeError("No single output file was confirmed.")
         target = Path(files[0]).resolve()
-        ext = ".mp3" if self.audio else ".mp4"
+        ext = ".mp3" if self.choice.audio else ".mp4"
         if (target.parent != folder or target.suffix.lower() != ext
                 or not target.is_file() or not target.stat().st_size):
             raise RuntimeError(f"Could not verify the final {ext} file in the chosen folder.")
@@ -170,21 +265,45 @@ class DownloadWorker(QThread):
 
     def hook(self, data):
         self.check_cancelled()
-        if data.get("status") == "finished":
-            self.progress.emit(-1, "Stream received. Preparing output…")
+        state = data.get("status")
+        if state not in ("downloading", "finished"):
             return
-        if data.get("status") != "downloading":
-            return
-        total = data.get("total_bytes") or data.get("total_bytes_estimate")
-        done = data.get("downloaded_bytes") or 0
-        pct = min(99, max(0, int(done * 100 / total))) if total and total > 0 else -1
         info = data.get("info_dict") or {}
-        label = "Audio" if info.get("vcodec") == "none" else "Video"
-        details = [f"{label} stream"]
-        if pct >= 0:
-            details.append(f"{pct}%")
-        if data.get("speed"):
-            details.append(f"{data['speed'] / 1048576:.2f} MiB/s")
-        if data.get("eta") is not None:
-            details.append(f"ETA {int(data['eta'])} s")
-        self.progress.emit(pct, "  •  ".join(details))
+        sid = str(info.get("format_id", ""))
+        if sid not in self.streams:
+            if len(self.streams) != 1:
+                return
+            sid = next(iter(self.streams))
+        stream = self.streams[sid]
+        if data.get("downloaded_bytes") is not None:
+            stream[0] = max(0, data["downloaded_bytes"])
+        exact, estimate = data.get("total_bytes"), data.get("total_bytes_estimate")
+        if exact or estimate:
+            stream[1], stream[2] = exact or estimate, not bool(exact)
+        if state == "finished":
+            stream[0] = max(stream[0], exact or 0)
+            if stream[0]:
+                stream[1], stream[2] = stream[0], False
+            stream[3] = True
+        done = sum(s[0] for s in self.streams.values())
+        known = all(s[1] for s in self.streams.values())
+        total = sum(max(s[0], s[1]) for s in self.streams.values()) if known else None
+        approx = any(s[2] for s in self.streams.values())
+        remaining = max(0, total - done) if total is not None else None
+        pct = min(99, int(done * 100 / total)) if total else -1
+        stats = (f"Downloaded: {byte_label(done)}   |   Total: {byte_label(total, approx)}"
+                 f"   |   Remaining: {byte_label(remaining, approx)}")
+        speed = data.get("speed")
+        if all(s[3] for s in self.streams.values()):
+            status = "Transfer finished · preparing output…"
+        elif state == "finished":
+            status = "Stream received · waiting for next stream…"
+        else:
+            status = "Downloading"
+            if speed:
+                status += f" · {byte_label(speed)}/s"
+                if remaining is not None:
+                    status += f" · ETA {int(remaining / speed)} s"
+            elif data.get("eta") is not None:
+                status += f" · Stream ETA {int(data['eta'])} s"
+        self.progress.emit(pct, status, stats)

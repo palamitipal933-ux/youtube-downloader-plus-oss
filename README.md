@@ -4,13 +4,13 @@ A small desktop GUI for saving individual videos you created or have explicit pe
 
 ## Features
 
-- MP4 video, with a maximum resolution from 480p to 2160p or Best available.
+- Link analysis before download, showing the actual compatible MP4 resolutions (including 144p, 240p and 360p where provided).
 - MP3 audio conversion targeting 192 kbps.
-- Stream progress, speed and estimated time remaining; output verification.
+- Combined video/audio transfer progress, downloaded/total/remaining MB, speed and estimated time remaining; final file verification.
 - A selectable destination, resumable partial downloads where supported, and cooperative cancellation.
 - No account credentials, browser cookies, or access-control bypass features.
 
-The selected resolution is a ceiling. If the source does not offer a compatible MP4, the app reports an error. Cancelling may take until the current network or processing step ends. Speed depends on the server and connection.
+Paste a link and click **Analyze link**. Select an available quality, then click **Start download**. The app does not upscale or silently fall back to another resolution. Transfer sizes are marked approximate when estimated, and unknown when the source does not report enough information. MP3 and merged output sizes can differ from transfer sizes. Cancelling may take until the current network or processing step ends. Speed depends on the server and connection.
 
 ## Installation
 

@@ -9,7 +9,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 from app import Window
-from downloader import DownloadWorker, SingleVideoDL, find_tool, media_options, output_folder, validate_url
+from downloader import Choice, DownloadWorker, SingleVideoDL, available_choices, media_options, output_folder, validate_url
+
+
+VIDEO = Choice("720p", (("22", 100, False),))
 
 
 class Tests(unittest.TestCase):
@@ -31,11 +34,26 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 output_folder(str(file))
 
-    def test_format_caps_and_audio(self):
-        self.assertIn("height<=720", media_options(False, "720p")["format"])
-        self.assertNotIn("/best/", media_options(False, "720p")["format"])
-        self.assertNotIn("height<=", media_options(False, "Best available")["format"])
-        self.assertEqual(media_options(True, "720p")["postprocessors"][0]["preferredcodec"], "mp3")
+    def test_available_resolutions_and_audio(self):
+        formats = [{"format_id": str(h), "height": h, "width": h * 16 // 9,
+                    "ext": "mp4", "vcodec": "h264", "acodec": "none", "filesize": h * 100}
+                   for h in (144, 240, 360, 480, 720)]
+        formats.append({"format_id": "audio", "ext": "m4a", "vcodec": "none",
+                        "acodec": "aac", "filesize": 1000})
+        video, audio = available_choices({"formats": formats})
+        self.assertEqual([c.label.split()[0] for c in video], ["720p", "480p", "360p", "240p", "144p"])
+        self.assertEqual(media_options(video[2])["format"], "best*[format_id=360]+best*[format_id=audio]")
+        self.assertEqual(video[2].size, 37000)
+        self.assertEqual(media_options(audio)["postprocessors"][0]["preferredquality"], "192")
+
+    def test_unknown_and_estimated_sizes(self):
+        video, _ = available_choices({"formats": [{"format_id": "mp4", "ext": "mp4"}]})
+        self.assertIsNone(video[0].size)
+        self.assertIn("unknown", video[0].label)
+        video, _ = available_choices({"duration": 10, "formats": [
+            {"format_id": "mp4", "ext": "mp4", "height": 720, "tbr": 800}]})
+        self.assertEqual(video[0].size, 1000000)
+        self.assertTrue(video[0].estimated)
 
     def test_playlist_rejected(self):
         with SingleVideoDL({"quiet": True}) as ydl:
@@ -45,7 +63,7 @@ class Tests(unittest.TestCase):
     @patch("downloader.find_tool", return_value="/example/bin/tool")
     def test_bad_return_code(self, _):
         with tempfile.TemporaryDirectory() as tmp, patch.object(SingleVideoDL, "download", return_value=1):
-            job = DownloadWorker("https://example.com/a", tmp, False, "720p", False)
+            job = DownloadWorker("https://example.com/a", tmp, VIDEO, False)
             # The fake tool paths are supplied to an otherwise real yt-dlp instance.
             job.run()
             self.assertFalse(job.result[0])
@@ -53,7 +71,7 @@ class Tests(unittest.TestCase):
 
     @patch("downloader.find_tool", return_value=None)
     def test_missing_ffmpeg(self, _):
-        job = DownloadWorker("https://example.com/a", ".", False, "720p", False)
+        job = DownloadWorker("https://example.com/a", ".", VIDEO, False)
         job.run()
         self.assertFalse(job.result[0])
         self.assertIn("FFmpeg", job.result[1])
@@ -61,19 +79,30 @@ class Tests(unittest.TestCase):
     @patch("downloader.find_tool", return_value="/example/bin/tool")
     def test_no_output_is_failure(self, _):
         with tempfile.TemporaryDirectory() as tmp, patch.object(SingleVideoDL, "download", return_value=0):
-            job = DownloadWorker("https://example.com/a", tmp, False, "720p", False)
+            job = DownloadWorker("https://example.com/a", tmp, VIDEO, False)
             job.run()
             self.assertFalse(job.result[0])
             self.assertIn("output file", job.result[1])
 
-    def test_progress_clamped(self):
-        job = DownloadWorker("https://example.com/a", ".", False, "720p", False)
+    def test_progress_aggregates_streams(self):
+        choice = Choice("720p", (("v", 80, False), ("a", 20, False)))
+        job = DownloadWorker("https://example.com/a", ".", choice, False)
         result = []
-        job.progress.connect(lambda percent, status: result.append(percent))
-        job.hook({"status": "downloading", "downloaded_bytes": 120, "total_bytes_estimate": 100})
-        job.hook({"status": "downloading", "downloaded_bytes": 12})
-        job.hook({"status": "finished"})
-        self.assertEqual(result, [99, -1, -1])
+        job.progress.connect(lambda percent, status, stats: result.append(percent))
+        job.hook({"status": "downloading", "info_dict": {"format_id": "v"}, "downloaded_bytes": 40})
+        job.hook({"status": "finished", "info_dict": {"format_id": "v"}, "total_bytes": 80})
+        job.hook({"status": "downloading", "info_dict": {"format_id": "a"}, "downloaded_bytes": 10})
+        job.hook({"status": "finished", "info_dict": {"format_id": "a"}, "total_bytes": 20})
+        self.assertEqual(result, [40, 80, 90, 99])
+
+    def test_unknown_progress(self):
+        job = DownloadWorker("https://example.com/a", ".", Choice("unknown", (("v", None, True),)), False)
+        result = []
+        job.progress.connect(lambda percent, status, stats: result.append((percent, stats)))
+        job.hook({"status": "downloading", "downloaded_bytes": 1000000})
+        self.assertEqual(result[0][0], -1)
+        self.assertIn("1.00 MB", result[0][1])
+        self.assertIn("Unknown", result[0][1])
 
     def test_cancel_and_close(self):
         import time
@@ -87,6 +116,9 @@ class Tests(unittest.TestCase):
         window = Window()
         window.show()
         window.url.setText("https://example.com/a")
+        window.analyzed_url = window.url.text()
+        window.video_choices = [VIDEO]
+        window.update_mode()
         with patch.object(DownloadWorker, "download", wait_until_cancelled):
             window.start_download()
             self.assertIsNotNone(window.worker)
@@ -100,9 +132,21 @@ class Tests(unittest.TestCase):
             self.assertFalse(window.isVisible())
             self.assertIn("Cancelled", window.log.toPlainText())
 
+    def test_url_change_invalidates_selection(self):
+        window = Window()
+        window.url.setText("https://example.com/a")
+        window.analyzed_url = window.url.text()
+        window.video_choices = [VIDEO]
+        window.update_mode()
+        self.assertTrue(window.start.isEnabled())
+        window.url.setText("https://example.com/b")
+        self.assertFalse(window.start.isEnabled())
+        self.assertEqual(window.quality.count(), 0)
+        window.close()
+
     def test_window_validation(self):
         window = Window()
-        window.start_download()
+        window.analyze_link()
         self.assertIsNone(window.worker)
         self.assertIn("valid HTTP", window.status.text())
         window.kind.setCurrentIndex(1)
